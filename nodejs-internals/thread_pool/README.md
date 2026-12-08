@@ -308,3 +308,292 @@ Increasing the thread pool size reduced queue waiting time and improved workload
 The eight-thread configuration achieved approximately a 6.72x speedup compared with the single-thread configuration for this specific workload.
 
 The experiment also demonstrates that task completion order is non-deterministic and that increasing the number of worker threads does not guarantee linear performance improvements.
+
+
+# libuv Thread Pool Saturation and Starvation (starvation.js)
+
+## Objective
+
+The objective of this experiment is to understand how CPU-intensive asynchronous operations can saturate the libuv thread pool and increase the latency of unrelated asynchronous operations without directly blocking the main JavaScript thread.
+
+The experiment also investigates the difference between thread pool saturation and event loop blocking.
+
+## Running the Experiment
+
+### Configuration 1 — Four Worker Threads
+
+```bash
+UV_THREADPOOL_SIZE=4 ./out/Release/node node_exp/thread_pool/starvation.js
+```
+
+### Configuration 2 — Five Worker Threads
+
+```bash
+UV_THREADPOOL_SIZE=5 ./out/Release/node node_exp/thread_pool/starvation.js
+```
+
+## Observed Results
+
+### Four Worker Threads
+
+```text
+Main completed 1.32 ms
+Timer completed 11.47 ms
+Crypto 2 completed 345.99 ms
+File reading completed 348.35 ms
+Crypto 1 completed 364.97 ms
+Crypto 3 completed 373.79 ms
+Crypto 0 completed 380.15 ms
+```
+
+### Five Worker Threads
+
+```text
+Main completed 1.41 ms
+File reading completed 7.64 ms
+Timer completed 12.29 ms
+Crypto 0 completed 348.21 ms
+Crypto 2 completed 355.50 ms
+Crypto 3 completed 365.59 ms
+Crypto 1 completed 390.78 ms
+```
+
+## Performance Comparison
+
+| Operation | 4 Threads | 5 Threads |
+|---|---:|---:|
+| Main script | 1.32 ms | 1.41 ms |
+| Timer | 11.47 ms | 12.29 ms |
+| File callback | 348.35 ms | 7.64 ms |
+| Crypto 0 | 380.15 ms | 348.21 ms |
+| Crypto 1 | 364.97 ms | 390.78 ms |
+| Crypto 2 | 345.99 ms | 355.50 ms |
+| Crypto 3 | 373.79 ms | 365.59 ms |
+| Last completion | 380.15 ms | 390.78 ms |
+
+## Shared Thread Pool Architecture
+
+Node.js uses the libuv thread pool for several asynchronous operations, including cryptographic computations and many file system operations.
+
+These operations share the same worker pool rather than having independent pools for each API.
+
+```text
+            Main JavaScript Thread
+                      |
+          +-----------+-----------+
+          |           |           |
+          v           v           v
+       PBKDF2      readFile    setTimeout
+          |           |           |
+          v           v           |
+      Native Bindings             |
+          |           |           |
+          +-----+-----+           |
+                |                 |
+                v                 |
+        libuv Work Queue          |
+                |                 |
+                v                 |
+          Thread Pool             |
+                |                 |
+                v                 |
+      Completion Notification     |
+                |                 |
+                +--------+--------+
+                         |
+                         v
+                     Event Loop
+                         |
+                         v
+                JavaScript Callbacks
+```
+
+Timer scheduling does not require a thread pool worker.
+
+## Experiment 1 — Thread Pool Saturation
+
+With `UV_THREADPOOL_SIZE=4`, the four cryptographic operations can occupy all available worker threads.
+
+```text
+Worker 1 -> Crypto 0
+Worker 2 -> Crypto 1
+Worker 3 -> Crypto 2
+Worker 4 -> Crypto 3
+
+Pending Work Queue:
+    File system operation
+```
+
+The file system operation must wait until a worker becomes available.
+
+The first cryptographic completion was observed at:
+
+```text
+Crypto 2 completed 345.99 ms
+```
+
+Shortly afterward:
+
+```text
+File reading completed 348.35 ms
+```
+
+The difference between these completion timestamps is approximately 2.36 milliseconds.
+
+This behavior is consistent with the file system operation waiting for an available worker.
+
+However, the exact queue waiting time and worker assignment were not directly measured.
+
+## Experiment 2 — Additional Worker Availability
+
+With `UV_THREADPOOL_SIZE=5`, an additional worker is available for file system work.
+
+```text
+Worker 1 -> Crypto 0
+Worker 2 -> Crypto 1
+Worker 3 -> Crypto 2
+Worker 4 -> Crypto 3
+Worker 5 -> File system work
+```
+
+The file callback executes at 7.64 milliseconds, before any cryptographic task completes.
+
+This demonstrates that additional worker availability can substantially reduce queue waiting time for unrelated operations.
+
+The worker assignments above are conceptual representations.
+
+## File Callback Latency Improvement
+
+```text
+Speedup = 348.35 / 7.64
+        = 45.60x
+```
+
+```text
+Latency reduction =
+    ((348.35 - 7.64) / 348.35) × 100
+
+    = 97.81%
+```
+
+Increasing the thread pool size from four to five resulted in approximately:
+
+- 45.60x improvement in observed file callback latency.
+- 97.81% reduction in observed file callback latency.
+
+The improvement is primarily consistent with reduced thread pool queue waiting time rather than an improvement in the underlying file system's processing speed.
+
+## Timer Independence
+
+The timer was configured with a delay of 10 milliseconds.
+
+| Thread Pool Size | Timer Completion |
+|---:|---:|
+| 4 | 11.47 ms |
+| 5 | 12.29 ms |
+
+Despite the thread pool being saturated in the four-thread configuration, the timer callback executed close to its configured delay.
+
+This is because `setTimeout()` does not depend on the libuv thread pool for callback scheduling.
+
+The main JavaScript thread and event loop remain available while native worker threads perform cryptographic computations.
+
+## Thread Pool Saturation vs Event Loop Blocking
+
+| Characteristic | Thread Pool Saturation | Event Loop Blocking |
+|---|---|---|
+| Primary affected resource | Native worker threads | Main JavaScript thread |
+| Main thread responsiveness | Can remain responsive | Reduced |
+| Timer callbacks | Can continue executing | Delayed |
+| File system operations | May wait for workers | Callback execution delayed |
+| Cryptographic operations | May wait for workers | Callback execution delayed |
+| Example | Multiple asynchronous PBKDF2 calls | Long synchronous JavaScript loop |
+
+Thread pool saturation delays operations that require native worker threads.
+
+Event loop blocking prevents the main JavaScript thread from processing callbacks regardless of whether their underlying operations have completed.
+
+## Latency vs Overall Completion Time
+
+An important observation is that increasing the thread pool size did not improve the final completion time of the entire experiment.
+
+| Metric | 4 Threads | 5 Threads |
+|---|---:|---:|
+| File callback | 348.35 ms | 7.64 ms |
+| Last completion | 380.15 ms | 390.78 ms |
+
+Although file callback latency improved significantly, the last completion occurred slightly later with five workers.
+
+This demonstrates that improving the latency of an individual operation does not necessarily improve the overall workload completion time.
+
+## Thread Pool Saturation in Production
+
+Consider a Node.js authentication service handling multiple concurrent password verification requests.
+
+If expensive cryptographic operations occupy all available libuv workers, unrelated file system operations and other thread-pool-dependent requests may experience increased latency.
+
+```text
+Concurrent Authentication Requests
+                 |
+                 v
+       Password Verification
+                 |
+                 v
+       libuv Thread Pool Saturation
+                 |
+                 v
+       Increased Queue Waiting Time
+                 |
+                 v
+       Delayed Unrelated Operations
+```
+
+This can occur even when the event loop remains responsive.
+
+Potential mitigation strategies include:
+
+- Limiting concurrency for expensive operations.
+- Implementing backpressure.
+- Applying workload-specific rate limiting.
+- Benchmarking appropriate thread pool sizes.
+- Isolating computationally expensive workloads.
+- Monitoring operation latency and event loop responsiveness.
+
+Increasing the thread pool size is not a universal solution because excessive worker counts can introduce CPU contention and resource overhead.
+
+## Key Learnings
+
+- The libuv thread pool is a shared runtime resource.
+- Asynchronous operations can experience queue waiting time.
+- CPU-intensive native operations can delay unrelated file system operations.
+- Thread pool saturation does not necessarily block the event loop.
+- Timers do not require thread pool workers.
+- Increasing worker availability can reduce individual operation latency.
+- Improved individual latency does not guarantee improved overall workload completion time.
+- Thread pool saturation and event loop blocking require different mitigation strategies.
+
+## Experiment Limitations
+
+- Results represent individual benchmark runs.
+- CPU utilization and actual worker assignments were not measured.
+- The benchmark does not directly measure queue waiting time.
+- The file system callback does not check its error argument.
+- The relative file path depends on the current working directory.
+- The observed file callback does not independently prove that the file was read successfully.
+- This experiment demonstrates temporary resource saturation and delayed execution, rather than indefinite task starvation.
+
+For reliable file system testing, use `__filename` or an absolute file path and check the callback error.
+
+## Conclusion
+
+This experiment demonstrates how saturation of the shared libuv thread pool can significantly increase the latency of unrelated asynchronous operations.
+
+Increasing the thread pool size from four to five reduced the observed file callback latency from 348.35 milliseconds to 7.64 milliseconds, an improvement of approximately 45.60x.
+
+Meanwhile, timer callbacks continued executing close to their configured delay in both configurations.
+
+The experiment demonstrates that a responsive event loop does not necessarily imply that all asynchronous subsystems are performing efficiently.
+
+Understanding shared resource contention is essential for designing scalable and predictable Node.js backend applications.
+
+
