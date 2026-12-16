@@ -1,13 +1,5 @@
 # Node.js TCP Internals and Network Backpressure
 
-## Objective
-
-The purpose of these experiments is to understand how Node.js handles TCP connections, socket communication, network I/O, event loop responsiveness and backpressure without using Express or other external frameworks.
-
-I wanted to understand how the concepts I previously studied — the event loop, libuv thread pool, buffers and streams — work together in network applications.
-
-## Fundamental Concepts
-
 | Concept | Description |
 |---|---|
 | TCP | Transmission Control Protocol, a reliable, ordered, bidirectional byte-stream transport protocol. |
@@ -16,24 +8,10 @@ I wanted to understand how the concepts I previously studied — the event loop,
 | Network I/O | Sending and receiving data through network connections. |
 | Non-blocking I/O | I/O that does not require the calling thread to wait until the operation can complete. |
 | Backpressure | A mechanism that regulates production when the consumer cannot keep up. |
-| Duplex stream | A stream that supports both reading and writing. A TCP socket is a duplex stream. |
+| Duplex stream | A stream that supports both reading and writing. A TCP socket is a duplex stream. 
 
-## Project Structure
 
-```text
-tcp_http/
-├── server(1).cjs
-├── client.cjs
-├── threadpool.js
-├── bad-server.js
-├── good-server.js
-├── slow-client.js
-└── README.md
-```
-
-The basic server filename reflects the uploaded file; use your actual repository filename if different.
-
-## 1. `server(1).cjs` — Basic TCP Server
+## 1. `server.cjs` — Basic TCP Server
 
 I created a TCP server using the built-in `node:net` module, listening on `127.0.0.1:8080`.
 
@@ -59,9 +37,6 @@ The socket represents the connection between the server and that particular clie
 | `error` | An error occurred on the socket. |
 | `socket.write()` | Sends or queues outgoing data. |
 
-### What I learned
-
-A TCP connection is bidirectional. The server can receive and send data through the same socket, independently of other connected clients.
 
 ## 2. `client.cjs` — TCP Byte Streams
 
@@ -73,7 +48,7 @@ client.write('World');
 client.write('Node.js');
 ```
 
-The server may receive these bytes together as `HelloWorldNode.js`, separately, or split across other chunk boundaries.
+I received `HelloWorldNode.js` in my terminal as a single chunk.
 
 **TCP preserves the order of bytes, but individual write calls do not correspond to individual data events.**
 
@@ -89,7 +64,7 @@ I compared asynchronous and synchronous cryptographic workloads while handling a
 
 The experiment uses four PBKDF2 operations, each with 1,000,000 iterations, SHA-512 and a 64-byte derived key. It also reads `data.bin`, writes a TCP response and schedules a 10 ms timer.
 
-The uploaded version uses `crypto.pbkdf2Sync()`. The asynchronous benchmark corresponds to the earlier variant using `crypto.pbkdf2()` with completion callbacks.
+I used `crypto.pbkdf2Sync()`. The asynchronous benchmark corresponds to the earlier variant using `crypto.pbkdf2()` with completion callbacks.
 
 ### Observed results
 
@@ -265,46 +240,6 @@ The writable queue was dramatically smaller with backpressure. Both reported dur
 
 However, the timing endpoints differ: the bad server measures the peer's `end` event, whereas the good server measures the end of its production loop before calling `socket.end()`. These are not directly comparable end-to-end transfer times. The bad server's queue value is measured after its write loop; the good server reports a tracked peak. Memory samples are not guaranteed process-wide peaks.
 
-## Running the Experiments
-
-From the `tcp_http` directory, start the basic server in one terminal:
-
-```bash
-node 'server(1).cjs'
-```
-
-In another terminal:
-
-```bash
-node client.cjs
-```
-
-Stop the client and server before starting the next experiment. The basic client does not explicitly close its connection.
-
-For the thread pool experiment, run from the Node.js repository root, with `node_exp/tcp_http/data.bin` present:
-
-```bash
-./out/Release/node node_exp/tcp_http/threadpool.js
-```
-
-Run the TCP client separately. To reproduce both configurations, use asynchronous PBKDF2 with a completion callback in one variant and synchronous PBKDF2 in the other. The uploaded file contains only the synchronous variant.
-
-For backpressure testing, return to the `tcp_http` directory and run one server at a time:
-
-```bash
-node bad-server.js
-# Or, after stopping the bad server:
-node good-server.js
-```
-
-In another terminal for each run:
-
-```bash
-node slow-client.js
-```
-
-All servers use port 8080, so they cannot listen on the same address and port simultaneously.
-
 ## Conclusion
 
 Through these experiments, I understood that TCP provides an ordered byte stream, while applications are responsible for defining message boundaries.
@@ -312,10 +247,3 @@ Through these experiments, I understood that TCP provides an ordered byte stream
 I also understood why TCP network I/O does not generally require a dedicated libuv worker for each connection, how synchronous computation can block network callbacks, and how ignoring backpressure can cause unnecessary memory consumption.
 
 Handling backpressure allowed the server to keep its writable queue small while transferring data to a slow client. These concepts are important for building scalable TCP servers, HTTP services, streaming applications and other network-intensive backend systems.
-
-## References
-
-- [Node.js Net API](https://nodejs.org/api/net.html)
-- [Node.js Stream API](https://nodejs.org/api/stream.html)
-- [libuv Design Overview](https://docs.libuv.org/en/v1.x/design.html)
-- [Node.js Crypto API](https://nodejs.org/api/crypto.html)
